@@ -4,7 +4,8 @@
         xmlns:local="clr-namespace:PdfToolbox"
         x:Name="Root" Title="PDF Toolbox" Width="1200" Height="800" Icon="app.ico"
         AllowDrop="True" Drop="Window_Drop" Loaded="Window_Loaded"
-        MouseEnter="Window_MouseEnter" MouseLeave="Window_MouseLeave">
+        MouseEnter="Window_MouseEnter" MouseLeave="Window_MouseLeave"
+        PreviewKeyDown="Window_PreviewKeyDown">
     <Window.Resources>
         <!-- Bouton = uniquement une image PNG (transparence), l'image est donnée par Tag -->
         <Style x:Key="IconBtn" TargetType="ButtonBase">
@@ -169,6 +170,8 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Button Style="{StaticResource IconBtn}" Click="AddFiles_Click" ToolTip="Ouvrir un PDF"
                             local:Ico.Source="pack://application:,,,/Assets/open.png"/>
+                    <Button Style="{StaticResource IconBtn}" Click="Print_Click" ToolTip="Imprimer (Ctrl+P)"
+                            local:Ico.Source="pack://application:,,,/Assets/print.png"/>
                     <ToggleButton x:Name="PanelToggle" Style="{StaticResource IconBtn}"
                                   Checked="PanelToggle_Changed" Unchecked="PanelToggle_Changed"
                                   ToolTip="Afficher / masquer la liste et l'export"

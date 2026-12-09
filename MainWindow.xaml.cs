@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<PdfFile> _files = new();
     private readonly ObservableCollection<PageItem> _pages = new();
     private PdfFile? _current;
+    private PdfDocument? _doc;
     private double _zoom = 1.0;
     private bool _updatingSlider;
     private FitMode _fit = FitMode.None;
@@ -149,6 +150,7 @@ public partial class MainWindow : Window
         {
             var doc = await PdfService.OpenAsync(file.Path);
             _current = file;
+            _doc = doc;
             _pages.Clear();
             for (uint i = 0; i < doc.PageCount; i++)
                 _pages.Add(new PageItem(doc, i, _zoom));
@@ -167,6 +169,7 @@ public partial class MainWindow : Window
     private void CloseViewer()
     {
         _current = null;
+        _doc = null;
         _pages.Clear();
         Title = AppTitle;
     }
@@ -246,6 +249,56 @@ public partial class MainWindow : Window
         if (Keyboard.Modifiers != ModifierKeys.Control) return;
         ApplyZoom(e.Delta > 0 ? _zoom * 1.1 : _zoom / 1.1);
         e.Handled = true;
+    }
+
+    // ───────────── Impression ─────────────
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.P && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            Print_Click(sender, e);
+            e.Handled = true;
+        }
+    }
+
+    private void Print_Click(object sender, RoutedEventArgs e)
+    {
+        if (_doc == null || _current == null) return;
+
+        int count = (int)_doc.PageCount;
+        var dlg = new PrintDialog
+        {
+            UserPageRangeEnabled = true,
+            MinPage = 1,
+            MaxPage = (uint)count,
+            PageRange = new PageRange(1, count)
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        int from = 1, to = count;
+        if (dlg.PageRangeSelection == PageRangeSelection.UserPages)
+        {
+            from = Math.Clamp(dlg.PageRange.PageFrom, 1, count);
+            to = Math.Clamp(dlg.PageRange.PageTo, from, count);
+        }
+        var indices = Enumerable.Range(from - 1, to - from + 1).ToList();
+
+        var paginator = new PdfPaginator(_doc, indices, new Size(dlg.PrintableAreaWidth, dlg.PrintableAreaHeight));
+        Mouse.OverrideCursor = Cursors.Wait;
+        try
+        {
+            dlg.PrintDocument(paginator, _current.Name);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Échec de l'impression :\n{ex.Message}", "Impression",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            Mouse.OverrideCursor = null;
+        }
     }
 
     // ───────────── Export en masse ─────────────
