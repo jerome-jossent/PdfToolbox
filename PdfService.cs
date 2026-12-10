@@ -1,6 +1,6 @@
-using System.IO;
-using System.Windows.Media.Imaging;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Data.Pdf;
+using Windows.Graphics.Imaging;
 using Windows.Storage;
 using Windows.Storage.Streams;
 
@@ -11,7 +11,7 @@ public static class PdfService
     // Facteur d'échelle de l'écran (150 % => 1.5) pour un affichage net
     public static double DisplayScale { get; set; } = 1.0;
 
-    // Windows.Data.Pdf n'aime pas les rendus concurrents : on sérialise
+    // Windows.Data.Pdf n'aime pas les rendus concurrents : on les sérialise
     private static readonly SemaphoreSlim _renderLock = new(1, 1);
 
     private const double MaxPixels = 9000; // garde-fou sur la taille d'une image
@@ -22,13 +22,21 @@ public static class PdfService
         return await PdfDocument.LoadFromFileAsync(file);
     }
 
-    /// <param name="scale">1.0 = 96 dpi (taille "native" WPF), 2.0 = 192 dpi, etc.</param>
-    public static async Task<BitmapSource> RenderAsync(PdfDocument doc, uint pageIndex, double scale)
+    /// <summary>Taille native d'une page en DIP (1/96 pouce).</summary>
+    public static (double Width, double Height) GetPageSize(PdfDocument doc, uint index)
+    {
+        using var page = doc.GetPage(index);
+        return (page.Size.Width, page.Size.Height);
+    }
+
+    /// <param name="scale">1.0 = 96 dpi (taille native), 2.0 = 192 dpi, etc.</param>
+    public static async Task<InMemoryRandomAccessStream> RenderToStreamAsync(
+        PdfDocument doc, uint index, double scale, bool transparentBackground = false)
     {
         await _renderLock.WaitAsync();
         try
         {
-            using var page = doc.GetPage(pageIndex);
+            using var page = doc.GetPage(index);
 
             double max = Math.Max(page.Size.Width, page.Size.Height);
             if (max * scale > MaxPixels) scale = MaxPixels / max;
@@ -37,21 +45,16 @@ public static class PdfService
             {
                 DestinationWidth = (uint)Math.Max(1, Math.Round(page.Size.Width * scale)),
                 DestinationHeight = (uint)Math.Max(1, Math.Round(page.Size.Height * scale)),
-                // Fond blanc : sinon transparent => noir une fois enregistré en JPG
-                BackgroundColor = Windows.UI.Color.FromArgb(255, 255, 255, 255)
+                // Fond blanc par défaut (sinon transparent => noir en JPG) ; transparent possible pour le PNG
+                BackgroundColor = transparentBackground
+                    ? Windows.UI.Color.FromArgb(0, 255, 255, 255)
+                    : Windows.UI.Color.FromArgb(255, 255, 255, 255)
             };
 
-            using var ms = new InMemoryRandomAccessStream();
-            await page.RenderToStreamAsync(ms, options);
-            ms.Seek(0);
-
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.StreamSource = ms.AsStreamForRead();
-            bmp.EndInit();
-            bmp.Freeze(); // utilisable depuis n'importe quel thread
-            return bmp;
+            var stream = new InMemoryRandomAccessStream();
+            await page.RenderToStreamAsync(stream, options);
+            stream.Seek(0);
+            return stream;
         }
         finally
         {
@@ -59,41 +62,75 @@ public static class PdfService
         }
     }
 
-    public record ExportProgress(int FileIndex, int FileCount, int Page, int PageCount, string FileName);
-
-    /// <summary>Exporte chaque page du PDF en JPG. Retourne le nombre d'images écrites.</summary>
-    public static async Task<int> ExportToJpgAsync(
-        string pdfPath, string outputDir, int dpi, int quality,
-        int fileIndex, int fileCount,
-        IProgress<ExportProgress>? progress, CancellationToken ct)
+    /// <summary>Rend une page en BitmapImage. À appeler depuis le thread d'interface.</summary>
+    public static async Task<BitmapImage> RenderBitmapAsync(PdfDocument doc, uint index, double scale)
     {
-        var doc = await OpenAsync(pdfPath);
-        string name = Path.GetFileNameWithoutExtension(pdfPath);
+        using var stream = await RenderToStreamAsync(doc, index, scale);
+        var bmp = new BitmapImage();
+        await bmp.SetSourceAsync(stream);
+        return bmp;
+    }
+
+    /// <summary>Miniature d'une page (largeur en pixels). À appeler depuis le thread d'interface.</summary>
+    public static async Task<BitmapImage> RenderThumbnailAsync(PdfDocument doc, uint index, double targetWidthPixels)
+    {
+        var (w, _) = GetPageSize(doc, index);
+        return await RenderBitmapAsync(doc, index, targetWidthPixels / w);
+    }
+
+    public enum ImageFormat { Jpg, Png }
+
+    /// <summary>Exporte chaque page du PDF en image (une page = une image). Retourne le nombre d'images écrites.</summary>
+    public static async Task<int> ExportAsync(
+        PdfDocument doc, string baseName, string outputDir,
+        ImageFormat format, int dpi, int quality, bool transparent,
+        IProgress<(int Page, int Count)>? progress, CancellationToken ct)
+    {
         Directory.CreateDirectory(outputDir);
 
         int count = (int)doc.PageCount;
         int digits = Math.Max(3, count.ToString().Length);
+        string extension = format == ImageFormat.Png ? "png" : "jpg";
         int written = 0;
 
         for (uint i = 0; i < doc.PageCount; i++)
         {
             ct.ThrowIfCancellationRequested();
-            progress?.Report(new ExportProgress(fileIndex, fileCount, (int)i, count, name));
+            progress?.Report(((int)i, count));
 
-            var bmp = await RenderAsync(doc, i, dpi / 96.0);
-            string target = Path.Combine(outputDir, $"{name}_p{(i + 1).ToString().PadLeft(digits, '0')}.jpg");
+            string target = Path.Combine(outputDir, $"{baseName}_p{(i + 1).ToString().PadLeft(digits, '0')}.{extension}");
 
-            await Task.Run(() =>
+            using var rendered = await RenderToStreamAsync(doc, i, dpi / 96.0,
+                transparentBackground: format == ImageFormat.Png && transparent);
+
+            if (format == ImageFormat.Png)
             {
-                var encoder = new JpegBitmapEncoder { QualityLevel = quality };
-                encoder.Frames.Add(BitmapFrame.Create(bmp));
-                using var fs = File.Create(target);
-                encoder.Save(fs);
-            }, ct);
+                // Le rendu est déjà un PNG (avec canal alpha si le fond est transparent) : on l'enregistre tel quel
+                using var source = rendered.AsStreamForRead();
+                using var file = new FileStream(target, FileMode.Create, FileAccess.Write);
+                await source.CopyToAsync(file, ct);
+            }
+            else
+            {
+                var decoder = await BitmapDecoder.CreateAsync(rendered);
+                using var software = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore);
+
+                // Qualité JPEG réglable (0.0 – 1.0)
+                var props = new BitmapPropertySet
+                {
+                    { "ImageQuality", new BitmapTypedValue(quality / 100.0f, Windows.Foundation.PropertyType.Single) }
+                };
+
+                using var file = new FileStream(target, FileMode.Create, FileAccess.ReadWrite);
+                var output = file.AsRandomAccessStream();
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, output, props);
+                encoder.SetSoftwareBitmap(software);
+                await encoder.FlushAsync();
+            }
             written++;
         }
 
-        progress?.Report(new ExportProgress(fileIndex, fileCount, count, count, name));
+        progress?.Report((count, count));
         return written;
     }
 }

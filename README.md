@@ -1,12 +1,15 @@
-# PDF Toolbox (WPF / .NET 8)
+# PDF Toolbox — version WinUI 3 (C# / .NET 8 / Windows App SDK 2.6.5)
 
-Prérequis : Windows 10/11 + SDK .NET 8.
+Prérequis : Windows 10 (1809+) ou 11, Visual Studio 2022 avec la charge de travail
+« Développement .NET Desktop » (composants Windows App SDK C# / modèles WinUI), accès Internet au premier build (NuGet).
 
-    dotnet run
+1. Ouvrir PdfToolbox.sln
+2. Configuration : Debug | x64
+3. F5 (ou Ctrl+F5)
 
-Interface 100 % icônes (PNG transparents dans Assets/ : remplacez-les par les vôtres en gardant les noms).
-- Barre du haut : visible uniquement quand la souris est sur la fenêtre
-- Le nom du PDF est affiché dans l'en-tête de la fenêtre
-- Panneau gauche (liste + export) masqué par défaut
-- Zoom : slider, loupes, Ctrl + molette ; ajustement auto largeur / hauteur ; 📌 premier plan
-- Export JPG en masse, puis proposition d'ouvrir le dossier
+Application non empaquetée (pas de MSIX), runtime embarqué : aucun runtime à installer.
+Publication : clic droit sur le projet > Publier, ou
+    dotnet publish -c Release -r win-x64
+
+Icônes PNG : dossier Assets/ (copiées à côté de l'exe).
+Impression : interface d'impression Windows (PrintManager / PrintDocument), aperçu fourni par l'application.

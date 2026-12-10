@@ -1,107 +1,290 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.IO;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Animation;
-using Microsoft.Win32;
+using System.Runtime.InteropServices;
+using Microsoft.UI;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Printing;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Data.Pdf;
+using Windows.Foundation;
+using Windows.Graphics.Printing;
+using Windows.Storage;
+using Windows.Storage.Pickers;
+using WinRT.Interop;
 
 namespace PdfToolbox;
 
-public partial class MainWindow : Window
+public sealed partial class MainWindow : Window
 {
     private const string AppTitle = "PDF Toolbox";
+    private const double PanelWidth = 320;
+
+    // true = la ligne du nom de fichier (en bas) reste toujours visible ; false = visible seulement au survol
+    private const bool FileNameBarAlwaysVisible = false;
 
     private enum FitMode { None, Width, Height }
 
     private readonly ObservableCollection<PdfFile> _files = new();
     private readonly ObservableCollection<PageItem> _pages = new();
+    private readonly IntPtr _hwnd;
+
     private PdfFile? _current;
     private PdfDocument? _doc;
     private double _zoom = 1.0;
     private bool _updatingSlider;
-    private FitMode _fit = FitMode.None;
-    private double _panelWidth = 300;
+    private bool _ready;
+    private bool _dialogOpen;
+    private FitMode _fit = FitMode.Width;          // ajustement à la largeur actif par défaut
     private CancellationTokenSource? _exportCts;
+    private bool _barVisible;
+    private DispatcherQueueTimer? _hoverTimer;
+
+    // Montage PDF
+    private readonly ObservableCollection<SourceDoc> _sources = new();
+    private readonly ObservableCollection<PagePick> _track = new();
+    private List<PagePick>? _dragItems;
+    private bool _dragFromTrack;
+    private bool _editorActive;
+    private ScrollViewer? _trackScroll;
+
+    // Détection de la souris sur la fenêtre (fonctionne aussi pour la zone de titre)
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    private const uint GA_ROOT = 2;
 
     public MainWindow()
     {
         InitializeComponent();
-        FileList.ItemsSource = _files;
-        PageList.ItemsSource = _pages;
+        _hwnd = WindowNative.GetWindowHandle(this);
 
-        // Ajustement à la largeur activé par défaut
-        _fit = FitMode.Width;
+        Title = AppTitle;
+
+        // Barre de titre personnalisée : la zone de titre devient notre barre flottante (masquée hors survol)
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(DragArea);
+        if (AppWindowTitleBar.IsCustomizationSupported())
+            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(1200, 800));
+        try { AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico")); } catch { }
+
+        FileList.ItemsSource = _files;
+        PageRepeater.ItemsSource = _pages;
+        SourceList.ItemsSource = _sources;
+        TrackList.ItemsSource = _track;
         FitWidthBtn.IsChecked = true;
+        if (FileNameBarAlwaysVisible) BottomBar.Opacity = 1;
+
+        // Ctrl + molette = zoom (handledEventsToo : le ScrollViewer marque l'évènement comme traité)
+        PageScroll.AddHandler(UIElement.PointerWheelChangedEvent,
+            new PointerEventHandler(PageScroll_PointerWheel), true);
+
+        Closed += (_, _) =>
+        {
+            _exportCts?.Cancel();
+            _hoverTimer?.Stop();
+        };
+        _ready = true;
+        RenumberTrack();
+        UpdateFormatUi();
+        UpdateTargetFolder();
     }
 
-    private void Window_Loaded(object sender, RoutedEventArgs e)
+    private async void RootGrid_Loaded(object sender, RoutedEventArgs e)
     {
-        PdfService.DisplayScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        PdfService.DisplayScale = RootGrid.XamlRoot.RasterizationScale;
         OutDirBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
-        ShowTopBar(IsMouseOver);
+        UpdateTargetFolder();
+
+        // Espace réservé aux boutons réduire / agrandir / fermer
+        UpdateCaptionInset();
+        RootGrid.SizeChanged += (_, _) => UpdateCaptionInset();
+
+        // Barre masquée au départ ; un minuteur la montre / la cache selon la position de la souris
+        SetCaptionButtonsVisible(false);
+        _hoverTimer = DispatcherQueue.CreateTimer();
+        _hoverTimer.Interval = TimeSpan.FromMilliseconds(120);
+        _hoverTimer.Tick += (_, _) => ShowTopBar(IsPointerOverWindow());
+        _hoverTimer.Start();
 
         // Ouverture depuis l'Explorateur (double-clic, « Ouvrir avec »…) : les fichiers arrivent en arguments
         var args = Environment.GetCommandLineArgs().Skip(1)
             .Where(a => a.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) && File.Exists(a))
             .ToList();
         if (args.Count > 0) AddFiles(args);
+        await Task.CompletedTask;
+    }
+
+    // ───────────── Boîtes de dialogue ─────────────
+
+    private async Task<ContentDialogResult> ShowDialogAsync(string title, string text,
+        string? primary = null, string close = "OK")
+    {
+        while (_dialogOpen) await Task.Delay(100);
+        _dialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                Title = title,
+                Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
+                CloseButtonText = close,
+                PrimaryButtonText = primary ?? "",
+                DefaultButton = primary != null ? ContentDialogButton.Primary : ContentDialogButton.Close
+            };
+            return await dialog.ShowAsync();
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
     }
 
     // ───────────── Barre d'outils : visible seulement si la souris est sur la fenêtre ─────────────
 
-    private void Window_MouseEnter(object sender, MouseEventArgs e) => ShowTopBar(true);
-    private void Window_MouseLeave(object sender, MouseEventArgs e) => ShowTopBar(false);
+    private bool IsPointerOverWindow()
+    {
+        if (!GetCursorPos(out var pt)) return false;
+        var hwnd = WindowFromPoint(pt);
+        return hwnd != IntPtr.Zero && GetAncestor(hwnd, GA_ROOT) == _hwnd;
+    }
+
+    private void UpdateCaptionInset()
+    {
+        double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+        double inset = AppWindowTitleBar.IsCustomizationSupported() ? AppWindow.TitleBar.RightInset / scale : 0;
+        CaptionInset.Width = new GridLength(Math.Max(inset, 0));
+    }
+
+    private void SetCaptionButtonsVisible(bool visible)
+    {
+        if (!AppWindowTitleBar.IsCustomizationSupported()) return;
+        var bar = AppWindow.TitleBar;
+        var clear = Colors.Transparent;
+        var fg = visible ? Colors.White : Colors.Transparent;
+        var hover = visible ? Windows.UI.Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Colors.Transparent;
+        var pressed = visible ? Windows.UI.Color.FromArgb(0x70, 0xFF, 0xFF, 0xFF) : Colors.Transparent;
+
+        bar.BackgroundColor = clear;
+        bar.InactiveBackgroundColor = clear;
+        bar.ButtonBackgroundColor = clear;
+        bar.ButtonInactiveBackgroundColor = clear;
+        bar.ButtonForegroundColor = fg;
+        bar.ButtonInactiveForegroundColor = fg;
+        bar.ButtonHoverBackgroundColor = hover;
+        bar.ButtonHoverForegroundColor = fg;
+        bar.ButtonPressedBackgroundColor = pressed;
+        bar.ButtonPressedForegroundColor = fg;
+    }
 
     private void ShowTopBar(bool show)
     {
+        if (_barVisible == show) return;
+        _barVisible = show;
+
         TopBar.IsHitTestVisible = show;
-        TopBar.BeginAnimation(OpacityProperty,
-            new DoubleAnimation(show ? 1 : 0, TimeSpan.FromMilliseconds(show ? 120 : 250)));
+        SetCaptionButtonsVisible(show);
+
+        Fade(TopBar, show);
+        if (!FileNameBarAlwaysVisible) Fade(BottomBar, show);
     }
 
-    // ───────────── Panneau de gauche (masqué par défaut) ─────────────
+    private static void Fade(UIElement target, bool show)
+    {
+        var anim = new DoubleAnimation
+        {
+            To = show ? 1 : 0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(show ? 120 : 250))
+        };
+        Storyboard.SetTarget(anim, target);
+        Storyboard.SetTargetProperty(anim, "Opacity");
+        var sb = new Storyboard();
+        sb.Children.Add(anim);
+        sb.Begin();
+    }
+
+    private void SetDocTitle(string? name)
+    {
+        Title = name == null ? AppTitle : $"{name} — {AppTitle}";   // barre des tâches
+        FileNameText.Text = name ?? "";                                // ligne dédiée en bas de la fenêtre
+        UpdateTargetFolder();
+    }
+
+    // ───────────── Fenêtre : premier plan, panneau ─────────────
+
+    private void Pin_Click(object sender, RoutedEventArgs e)
+    {
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+            presenter.IsAlwaysOnTop = PinToggle.IsChecked == true;
+    }
 
     private void PanelToggle_Changed(object sender, RoutedEventArgs e) =>
         SetPanelVisible(PanelToggle.IsChecked == true);
 
     private void SetPanelVisible(bool visible)
     {
-        if (visible)
-        {
-            LeftPanel.Visibility = Visibility.Visible;
-            Splitter.Visibility = Visibility.Visible;
-            LeftCol.MinWidth = 220;
-            LeftCol.Width = new GridLength(_panelWidth);
-            SplitCol.Width = new GridLength(5);
-        }
-        else
-        {
-            if (LeftCol.ActualWidth > 0) _panelWidth = LeftCol.ActualWidth;
-            LeftCol.MinWidth = 0;
-            LeftCol.Width = new GridLength(0);
-            SplitCol.Width = new GridLength(0);
-            LeftPanel.Visibility = Visibility.Collapsed;
-            Splitter.Visibility = Visibility.Collapsed;
-        }
+        LeftCol.Width = new GridLength(visible ? PanelWidth : 0);
+        LeftPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (PanelToggle.IsChecked != visible) PanelToggle.IsChecked = visible;
     }
 
-    // ───────────── Gestion de la liste de fichiers ─────────────
+    // ───────────── Liste de fichiers ─────────────
 
-    private void AddFiles_Click(object sender, RoutedEventArgs e)
+    private async void AddFiles_Click(object sender, RoutedEventArgs e) => await PickFilesAsync();
+
+    private async void OpenAccel_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        var dlg = new OpenFileDialog { Filter = "Fichiers PDF (*.pdf)|*.pdf", Multiselect = true };
-        if (dlg.ShowDialog(this) == true) AddFiles(dlg.FileNames);
+        args.Handled = true;
+        await PickFilesAsync();
     }
 
-    private void Window_Drop(object sender, DragEventArgs e)
+    private async Task PickFilesAsync()
     {
-        if (e.Data.GetData(DataFormats.FileDrop) is string[] paths)
-            AddFiles(paths.Where(p => p.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)));
+        var picker = new FileOpenPicker();
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        picker.FileTypeFilter.Add(".pdf");
+        var files = await picker.PickMultipleFilesAsync();
+        if (files != null && files.Count > 0) AddFiles(files.Select(f => f.Path));
+    }
+
+    private void Root_DragOver(object sender, DragEventArgs e)
+    {
+        if (e.DataView.Contains(StandardDataFormats.StorageItems))
+            e.AcceptedOperation = DataPackageOperation.Copy;
+    }
+
+    private async void Root_Drop(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var deferral = e.GetDeferral();
+        try
+        {
+            var items = await e.DataView.GetStorageItemsAsync();
+            var paths = items.OfType<StorageFile>()
+                .Select(f => f.Path)
+                .Where(p => p.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (paths.Count > 0)
+            {
+                if (_editorActive) await AddSourcesAsync(paths);
+                else AddFiles(paths);
+            }
+        }
+        finally
+        {
+            deferral.Complete();
+        }
     }
 
     private void AddFiles(IEnumerable<string> paths)
@@ -119,14 +302,18 @@ public partial class MainWindow : Window
             first ??= existing;
         }
         // Le premier fichier ouvert est toujours affiché (même si le panneau est masqué)
-        if (first != null) FileList.SelectedItem = first;
+        if (first != null)
+        {
+            if (FileList.SelectedItem == first) _ = ShowAsync(first);
+            else FileList.SelectedItem = first;
+        }
         // Plusieurs fichiers : on montre le panneau pour pouvoir naviguer / exporter
         if (list.Count > 1) SetPanelVisible(true);
     }
 
     private void Remove_Click(object sender, RoutedEventArgs e)
     {
-        foreach (var f in FileList.SelectedItems.Cast<PdfFile>().ToList()) _files.Remove(f);
+        foreach (var f in FileList.SelectedItems.OfType<PdfFile>().ToList()) _files.Remove(f);
         if (_current != null && !_files.Contains(_current)) CloseViewer();
     }
 
@@ -154,15 +341,15 @@ public partial class MainWindow : Window
             _pages.Clear();
             for (uint i = 0; i < doc.PageCount; i++)
                 _pages.Add(new PageItem(doc, i, _zoom));
-            Title = $"{file.Name} — {AppTitle}"; // le nom du fichier est dans l'en-tête de la fenêtre
-            ApplyFit(); // si un mode d'ajustement est actif, on l'applique au nouveau document
+            SetDocTitle(file.Name);
+            ApplyFit();
+            UpdateVisiblePages();
         }
         catch (Exception ex)
         {
             CloseViewer();
-            MessageBox.Show(this,
-                $"Impossible d'ouvrir « {file.Name} ».\n(PDF protégé par mot de passe ou corrompu ?)\n\n{ex.Message}",
-                "Erreur", MessageBoxButton.OK, MessageBoxImage.Warning);
+            await ShowDialogAsync("Erreur",
+                $"Impossible d'ouvrir « {file.Name} ».\n(PDF protégé par mot de passe ou corrompu ?)\n\n{ex.Message}");
         }
     }
 
@@ -171,8 +358,31 @@ public partial class MainWindow : Window
         _current = null;
         _doc = null;
         _pages.Clear();
-        Title = AppTitle;
+        SetDocTitle(null);
+        PageRangeText.Text = "";
     }
+
+    // Les éléments sortis de l'écran libèrent leur image ; ceux qui reviennent la redemandent
+    private void PageRepeater_ElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    {
+        if (args.Element is FrameworkElement fe && args.Index >= 0 && args.Index < _pages.Count)
+        {
+            var item = _pages[args.Index];
+            fe.Tag = item;
+            item.EnsureLoaded();
+        }
+    }
+
+    private void PageRepeater_ElementClearing(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
+    {
+        if (args.Element is FrameworkElement fe && fe.Tag is PageItem item)
+        {
+            item.Release();
+            fe.Tag = null;
+        }
+    }
+
+    // ───────────── Zoom ─────────────
 
     // Zoom "technique" : ne modifie pas le mode d'ajustement
     private void SetZoom(double zoom)
@@ -183,8 +393,9 @@ public partial class MainWindow : Window
         _updatingSlider = true;
         ZoomSlider.Value = _zoom;
         _updatingSlider = false;
-        ZoomSlider.ToolTip = $"{_zoom * 100:0} %";
+        ToolTipService.SetToolTip(ZoomSlider, $"{_zoom * 100:0} %");
         foreach (var p in _pages) p.SetZoom(_zoom);
+        UpdateVisiblePages();
     }
 
     // Zoom manuel : désactive l'ajustement automatique
@@ -194,15 +405,23 @@ public partial class MainWindow : Window
         SetZoom(zoom);
     }
 
-    private void ZoomSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void ZoomSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (!IsLoaded || _updatingSlider) return;
+        if (!_ready || _updatingSlider) return;
         ApplyZoom(e.NewValue);
     }
 
     private void ZoomIn_Click(object sender, RoutedEventArgs e) => ApplyZoom(_zoom * 1.2);
     private void ZoomOut_Click(object sender, RoutedEventArgs e) => ApplyZoom(_zoom / 1.2);
     private void Zoom100_Click(object sender, RoutedEventArgs e) => ApplyZoom(1.0);
+
+    private void PageScroll_PointerWheel(object sender, PointerRoutedEventArgs e)
+    {
+        if (!e.KeyModifiers.HasFlag(Windows.System.VirtualKeyModifiers.Control)) return;
+        int delta = e.GetCurrentPoint(PageScroll).Properties.MouseWheelDelta;
+        ApplyZoom(delta > 0 ? _zoom * 1.1 : _zoom / 1.1);
+        e.Handled = true;
+    }
 
     // ───────────── Ajustement automatique largeur / hauteur ─────────────
 
@@ -215,6 +434,7 @@ public partial class MainWindow : Window
     private void SetFit(FitMode mode)
     {
         _fit = mode;
+        if (!_ready) return;
         FitWidthBtn.IsChecked = mode == FitMode.Width;
         FitHeightBtn.IsChecked = mode == FitMode.Height;
         ApplyFit();
@@ -227,13 +447,13 @@ public partial class MainWindow : Window
         double zoom;
         if (_fit == FitMode.Width)
         {
-            double avail = PageList.ActualWidth - SystemParameters.VerticalScrollBarWidth - 24;
+            double avail = PageScroll.ActualWidth - 1;      // pleine largeur : plus de marges à gauche / droite
             if (avail <= 0) return;
             zoom = avail / _pages.Max(p => p.BaseWidth);
         }
         else
         {
-            double avail = PageList.ActualHeight - 16 - 12; // marges haut/bas des pages
+            double avail = PageScroll.ActualHeight - 32;    // marges haut/bas
             if (avail <= 0) return;
             zoom = avail / _pages.Max(p => p.BaseHeight);
         }
@@ -241,140 +461,141 @@ public partial class MainWindow : Window
     }
 
     // Le mode d'ajustement suit le redimensionnement de la fenêtre / du panneau
-    private void PageList_SizeChanged(object sender, SizeChangedEventArgs e) => ApplyFit();
-
-    // Ctrl + molette = zoom
-    private void PageList_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    private void PageScroll_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (Keyboard.Modifiers != ModifierKeys.Control) return;
-        ApplyZoom(e.Delta > 0 ? _zoom * 1.1 : _zoom / 1.1);
-        e.Handled = true;
+        ApplyFit();
+        UpdateVisiblePages();
     }
 
-    // ───────────── Impression ─────────────
+    // ───────────── Numéros des pages visibles (ex. 23, 22-23, 20-25) ─────────────
 
-    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    private void PageScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e) => UpdateVisiblePages();
+
+    private void UpdateVisiblePages()
     {
-        if (e.Key == Key.P && Keyboard.Modifiers == ModifierKeys.Control)
+        if (!_ready) return;
+        if (_pages.Count == 0)
         {
-            Print_Click(sender, e);
-            e.Handled = true;
+            PageRangeText.Text = "";
+            return;
         }
+
+        double top = PageScroll.VerticalOffset;
+        double bottom = top + PageScroll.ViewportHeight;
+        double y = 8;                       // marge haute de la liste de pages
+        int first = -1, last = -1;
+
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            double height = _pages[i].Height;
+            double pageTop = y, pageBottom = y + height;
+            if (pageTop >= bottom) break;
+
+            // Une page compte comme visible si une part suffisante est à l'écran (évite les « 22-23 » pour 3 pixels)
+            double overlap = Math.Min(pageBottom, bottom) - Math.Max(pageTop, top);
+            if (overlap >= Math.Min(height * 0.2, 80))
+            {
+                if (first < 0) first = i;
+                last = i;
+            }
+            y = pageBottom + 16;            // espacement entre les pages
+        }
+
+        if (first < 0) return;              // entre deux pages : on garde l'affichage précédent
+        PageRangeText.Text = first == last ? $"{first + 1}" : $"{first + 1}-{last + 1}";
     }
 
-    private void Print_Click(object sender, RoutedEventArgs e)
+    // ───────────── Export du PDF ouvert ─────────────
+
+    private async void BrowseOut_Click(object sender, RoutedEventArgs e)
     {
-        if (_doc == null || _current == null) return;
-
-        int count = (int)_doc.PageCount;
-        var dlg = new PrintDialog
-        {
-            UserPageRangeEnabled = true,
-            MinPage = 1,
-            MaxPage = (uint)count,
-            PageRange = new PageRange(1, count)
-        };
-        if (dlg.ShowDialog() != true) return;
-
-        int from = 1, to = count;
-        if (dlg.PageRangeSelection == PageRangeSelection.UserPages)
-        {
-            from = Math.Clamp(dlg.PageRange.PageFrom, 1, count);
-            to = Math.Clamp(dlg.PageRange.PageTo, from, count);
-        }
-        var indices = Enumerable.Range(from - 1, to - from + 1).ToList();
-
-        var paginator = new PdfPaginator(_doc, indices, new Size(dlg.PrintableAreaWidth, dlg.PrintableAreaHeight));
-        Mouse.OverrideCursor = Cursors.Wait;
-        try
-        {
-            dlg.PrintDocument(paginator, _current.Name);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, $"Échec de l'impression :\n{ex.Message}", "Impression",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-        finally
-        {
-            Mouse.OverrideCursor = null;
-        }
-    }
-
-    // ───────────── Export en masse ─────────────
-
-    private void BrowseOut_Click(object sender, RoutedEventArgs e)
-    {
-        var dlg = new OpenFolderDialog { Title = "Dossier de sortie" };
-        if (dlg.ShowDialog(this) == true) OutDirBox.Text = dlg.FolderName;
+        var picker = new FolderPicker();
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        picker.FileTypeFilter.Add("*");
+        var folder = await picker.PickSingleFolderAsync();
+        if (folder != null) OutDirBox.Text = folder.Path;
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e) => _exportCts?.Cancel();
 
+    private void OutDirBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateTargetFolder();
+    private void SubFolderBox_Changed(object sender, RoutedEventArgs e) => UpdateTargetFolder();
+    private void FormatBox_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateFormatUi();
+
+    // Qualité = JPG uniquement ; fond transparent = PNG uniquement
+    private void UpdateFormatUi()
+    {
+        if (!_ready) return;
+        bool png = FormatBox.SelectedIndex == 1;
+        QualitySlider.IsEnabled = !png;
+        TransparentBox.IsEnabled = png;
+    }
+
+    /// <summary>Dossier cible : dossier de sortie, + sous-dossier au nom du PDF si la case est cochée.</summary>
+    private string GetTargetDir()
+    {
+        string root = OutDirBox.Text.Trim();
+        if (SubFolderBox.IsChecked == true && _current != null)
+            return System.IO.Path.Combine(root, System.IO.Path.GetFileNameWithoutExtension(_current.Path));
+        return root;
+    }
+
+    private void UpdateTargetFolder()
+    {
+        if (!_ready) return;
+        TargetFolderText.Text = string.IsNullOrWhiteSpace(OutDirBox.Text) ? "" : GetTargetDir();
+    }
+
     private async void Export_Click(object sender, RoutedEventArgs e)
     {
-        var targets = FileList.SelectedItems.Count > 0
-            ? FileList.SelectedItems.Cast<PdfFile>().ToList()
-            : _files.ToList();
-
-        if (targets.Count == 0)
+        if (_doc == null || _current == null)
         {
-            MessageBox.Show(this, "Ajoutez d'abord des fichiers PDF.", "Export");
+            await ShowDialogAsync("Export", "Ouvrez d'abord un PDF.");
             return;
         }
         if (string.IsNullOrWhiteSpace(OutDirBox.Text))
         {
-            MessageBox.Show(this, "Choisissez un dossier de sortie.", "Export");
+            await ShowDialogAsync("Export", "Choisissez un dossier de sortie.");
             return;
         }
 
-        int dpi = int.Parse(((ComboBoxItem)DpiBox.SelectedItem).Content.ToString()!);
+        // Le fichier ouvert au moment du clic (l'utilisateur peut en ouvrir un autre pendant l'export)
+        var doc = _doc;
+        string baseName = System.IO.Path.GetFileNameWithoutExtension(_current.Path);
+        string targetDir = GetTargetDir();
+
+        var format = FormatBox.SelectedIndex == 1 ? PdfService.ImageFormat.Png : PdfService.ImageFormat.Jpg;
+        int dpi = int.Parse(DpiBox.SelectedItem?.ToString() ?? "150");
         int quality = (int)QualitySlider.Value;
-        bool subFolders = SubFolderBox.IsChecked == true;
-        string outRoot = OutDirBox.Text;
+        bool transparent = format == PdfService.ImageFormat.Png && TransparentBox.IsChecked == true;
 
         _exportCts = new CancellationTokenSource();
         ExportBtn.IsEnabled = false;
         CancelBtn.IsEnabled = true;
-        Progress.Value = 0;
+        ExportProgressBar.Value = 0;
 
-        var progress = new Progress<PdfService.ExportProgress>(p =>
+        var progress = new Progress<(int Page, int Count)>(p =>
         {
-            double fraction = (p.FileIndex + (p.PageCount == 0 ? 1.0 : (double)p.Page / p.PageCount)) / p.FileCount;
-            Progress.Value = fraction * 100;
-            Progress.ToolTip = $"{p.FileIndex + 1}/{p.FileCount} : {p.FileName} — {Math.Min(p.Page + 1, p.PageCount)}/{p.PageCount}";
+            ExportProgressBar.Value = p.Count == 0 ? 100 : 100.0 * p.Page / p.Count;
+            ToolTipService.SetToolTip(ExportProgressBar, $"{Math.Min(p.Page + 1, p.Count)}/{p.Count}");
         });
 
         int total = 0;
         bool cancelled = false;
-        var errors = new List<string>();
-        var outputDirs = new List<string>(); // dossiers dans lesquels des images ont réellement été écrites
+        string? error = null;
         try
         {
-            for (int i = 0; i < targets.Count; i++)
-            {
-                _exportCts.Token.ThrowIfCancellationRequested();
-                var f = targets[i];
-                string dir = subFolders
-                    ? Path.Combine(outRoot, Path.GetFileNameWithoutExtension(f.Path))
-                    : outRoot;
-                try
-                {
-                    int n = await PdfService.ExportToJpgAsync(
-                        f.Path, dir, dpi, quality, i, targets.Count, progress, _exportCts.Token);
-                    total += n;
-                    if (n > 0) outputDirs.Add(dir);
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { errors.Add($"{f.Name} : {ex.Message}"); }
-            }
-            Progress.ToolTip = $"{total} image(s)";
-            Progress.Value = 100;
+            total = await PdfService.ExportAsync(doc, baseName, targetDir, format, dpi, quality, transparent,
+                progress, _exportCts.Token);
+            ExportProgressBar.Value = 100;
         }
         catch (OperationCanceledException)
         {
             cancelled = true;
-            Progress.ToolTip = $"{total} image(s)";
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
         }
         finally
         {
@@ -384,37 +605,516 @@ public partial class MainWindow : Window
         }
 
         if (cancelled) return;
-
-        string errorText = errors.Count > 0
-            ? "\n\nFichiers non exportés :\n" + string.Join("\n", errors)
-            : "";
-
-        if (total == 0)
+        if (error != null)
         {
-            if (errors.Count > 0)
-                MessageBox.Show(this, "Aucune image créée." + errorText, "Export",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            await ShowDialogAsync("Export", $"L'export a échoué :\n{error}");
             return;
         }
+        if (total == 0) return;
 
-        var answer = MessageBox.Show(this,
-            $"Export terminé : {total} image(s) créée(s).{errorText}\n\nOuvrir le dossier contenant les images ?",
-            "Export terminé", MessageBoxButton.YesNo,
-            errors.Count > 0 ? MessageBoxImage.Warning : MessageBoxImage.Question);
+        var answer = await ShowDialogAsync("Export terminé",
+            $"{total} image(s) créée(s) dans :\n{targetDir}\n\nOuvrir le dossier ?",
+            primary: "Oui", close: "Non");
 
-        if (answer == MessageBoxResult.Yes)
+        if (answer == ContentDialogResult.Primary)
         {
-            // Un seul dossier de destination (ex. un seul sous-dossier) => on l'ouvre directement ; sinon le dossier racine
-            var distinct = outputDirs.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            string target = distinct.Count == 1 ? distinct[0] : outRoot;
             try
             {
-                Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
+                Process.Start(new ProcessStartInfo { FileName = targetDir, UseShellExecute = true });
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, $"Impossible d'ouvrir le dossier :\n{ex.Message}", "Erreur");
+                await ShowDialogAsync("Erreur", $"Impossible d'ouvrir le dossier :\n{ex.Message}");
             }
         }
+    }
+
+    // ───────────── Montage : insérer, déplacer, supprimer, concaténer ─────────────
+
+    private void EditorToggle_Click(object sender, RoutedEventArgs e) => SetEditorVisible(EditorToggle.IsChecked == true);
+    private void EditorBack_Click(object sender, RoutedEventArgs e) => SetEditorVisible(false);
+
+    private void SetEditorVisible(bool visible)
+    {
+        _editorActive = visible;
+        EditorView.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (EditorToggle.IsChecked != visible) EditorToggle.IsChecked = visible;
+
+        // Première ouverture : le PDF affiché devient la première source, toutes ses pages sont sur la piste
+        // (il suffit alors de supprimer les pages à retirer, puis d'enregistrer)
+        if (visible && _sources.Count == 0 && _track.Count == 0 && _current != null)
+            _ = InitEditorFromCurrentAsync(_current.Path);
+    }
+
+    private async Task InitEditorFromCurrentAsync(string path)
+    {
+        var source = await AddSourceAsync(path);
+        if (source == null) return;
+        for (int i = 0; i < source.PageCount; i++) _track.Add(new PagePick(source, i));
+        RenumberTrack();
+        SourceList.SelectedItem = source;
+    }
+
+    private async Task<SourceDoc?> AddSourceAsync(string path)
+    {
+        var existing = _sources.FirstOrDefault(s => string.Equals(s.Path, path, StringComparison.OrdinalIgnoreCase));
+        if (existing != null) return existing;
+        try
+        {
+            var doc = await PdfService.OpenAsync(path);
+            var source = new SourceDoc(path, doc);
+            for (int i = 0; i < source.PageCount; i++) source.Pages.Add(new PagePick(source, i));
+            _sources.Add(source);
+            return source;
+        }
+        catch (Exception ex)
+        {
+            await ShowDialogAsync("Erreur",
+                $"Impossible d'ouvrir « {System.IO.Path.GetFileName(path)} ».\n(PDF protégé par mot de passe ou corrompu ?)\n\n{ex.Message}");
+            return null;
+        }
+    }
+
+    private async Task AddSourcesAsync(IEnumerable<string> paths)
+    {
+        SourceDoc? first = null;
+        foreach (var path in paths.ToList())
+        {
+            var source = await AddSourceAsync(path);
+            first ??= source;
+        }
+        if (first != null) SourceList.SelectedItem = first;
+    }
+
+    private async void AddSources_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new FileOpenPicker();
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        picker.FileTypeFilter.Add(".pdf");
+        var files = await picker.PickMultipleFilesAsync();
+        if (files != null && files.Count > 0) await AddSourcesAsync(files.Select(f => f.Path));
+    }
+
+    private void RemoveSource_Click(object sender, RoutedEventArgs e)
+    {
+        if (SourceList.SelectedItem is not SourceDoc source) return;
+
+        for (int i = _track.Count - 1; i >= 0; i--)
+            if (_track[i].Source == source) _track.RemoveAt(i);
+        _sources.Remove(source);
+        RenumberTrack();
+
+        SourceList.SelectedItem = _sources.FirstOrDefault();
+        if (_sources.Count == 0) SourcePagesGrid.ItemsSource = null;
+    }
+
+    private void SourceList_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
+        SourcePagesGrid.ItemsSource = (SourceList.SelectedItem as SourceDoc)?.Pages;
+
+    // Bouton « ajouter à la piste » (alternative au glisser-déposer)
+    private void AddToTrack_Click(object sender, RoutedEventArgs e)
+    {
+        if (SourceList.SelectedItem is not SourceDoc source) return;
+
+        var picks = SourcePagesGrid.SelectedItems.OfType<PagePick>().OrderBy(p => p.PageIndex).ToList();
+        if (picks.Count == 0) picks = source.Pages.ToList();   // rien de sélectionné : tout le PDF
+
+        // Après la dernière page sélectionnée de la piste, sinon à la fin
+        int index = _track.Count;
+        var selected = TrackList.SelectedItems.OfType<PagePick>().Select(p => _track.IndexOf(p)).Where(i => i >= 0).ToList();
+        if (selected.Count > 0) index = selected.Max() + 1;
+
+        InsertIntoTrack(picks, index);
+    }
+
+    private void RemoveFromTrack_Click(object sender, RoutedEventArgs e) => RemoveSelectedFromTrack();
+
+    private void Track_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == Windows.System.VirtualKey.Delete)
+        {
+            RemoveSelectedFromTrack();
+            e.Handled = true;
+        }
+    }
+
+    private void RemoveSelectedFromTrack()
+    {
+        var selected = TrackList.SelectedItems.OfType<PagePick>().ToList();
+        if (selected.Count == 0) return;
+
+        int first = selected.Min(p => _track.IndexOf(p));
+        foreach (var p in selected) _track.Remove(p);
+        RenumberTrack();
+        if (_track.Count > 0) TrackList.SelectedIndex = Math.Min(first, _track.Count - 1);
+    }
+
+    private void InsertIntoTrack(IEnumerable<PagePick> picks, int index)
+    {
+        index = Math.Clamp(index, 0, _track.Count);
+        var created = new List<PagePick>();
+        foreach (var p in picks)
+        {
+            var copy = new PagePick(p.Source, p.PageIndex);
+            _track.Insert(index++, copy);
+            created.Add(copy);
+        }
+        RenumberTrack();
+        SelectInTrack(created);
+        if (created.Count > 0) TrackList.ScrollIntoView(created[0]);
+    }
+
+    private void MoveInTrack(IEnumerable<PagePick> items, int index)
+    {
+        var moving = items.Where(i => _track.Contains(i)).OrderBy(i => _track.IndexOf(i)).ToList();
+        if (moving.Count == 0) return;
+
+        int shift = moving.Count(m => _track.IndexOf(m) < index);   // les pages déplacées situées avant le point d'insertion
+        foreach (var m in moving) _track.Remove(m);
+        index = Math.Clamp(index - shift, 0, _track.Count);
+        foreach (var m in moving) _track.Insert(index++, m);
+
+        RenumberTrack();
+        SelectInTrack(moving);
+    }
+
+    private void SelectInTrack(IEnumerable<PagePick> items)
+    {
+        TrackList.SelectedItems.Clear();
+        foreach (var item in items) TrackList.SelectedItems.Add(item);
+    }
+
+    private void RenumberTrack()
+    {
+        for (int i = 0; i < _track.Count; i++) _track[i].Position = i + 1;
+        TrackCountText.Text = _track.Count == 0 ? "" : $"{_track.Count} page(s)";
+        TrackHint.Visibility = _track.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // ── Glisser-déposer ──
+
+    private void SourcePages_DragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    {
+        _dragItems = e.Items.OfType<PagePick>().OrderBy(p => p.PageIndex).ToList();
+        _dragFromTrack = false;
+        e.Data.SetText("pages");
+        e.Data.RequestedOperation = DataPackageOperation.Copy;
+    }
+
+    private void Track_DragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    {
+        _dragItems = e.Items.OfType<PagePick>().OrderBy(p => _track.IndexOf(p)).ToList();
+        _dragFromTrack = true;
+        e.Data.SetText("pages");
+        e.Data.RequestedOperation = DataPackageOperation.Move;
+    }
+
+    private void Drag_ItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        _dragItems = null;
+        HideDropIndicator();
+    }
+
+    private void Track_DragOver(object sender, DragEventArgs e)
+    {
+        if (_dragItems == null) return;
+        e.AcceptedOperation = _dragFromTrack ? DataPackageOperation.Move : DataPackageOperation.Copy;
+        e.DragUIOverride.IsCaptionVisible = false;
+        e.DragUIOverride.IsGlyphVisible = false;
+
+        var pos = e.GetPosition(TrackList);
+        var (_, x) = GetInsertPoint(pos);
+        TrackDropIndicator.Margin = new Thickness(Math.Max(x - 2, 0), 8, 0, 8);
+        TrackDropIndicator.Visibility = Visibility.Visible;
+        AutoScrollTrack(pos);
+        e.Handled = true;
+    }
+
+    private void Track_DragLeave(object sender, DragEventArgs e) => HideDropIndicator();
+
+    private void Track_Drop(object sender, DragEventArgs e)
+    {
+        if (_dragItems == null) return;
+        var (index, _) = GetInsertPoint(e.GetPosition(TrackList));
+        HideDropIndicator();
+
+        if (_dragFromTrack) MoveInTrack(_dragItems, index);
+        else InsertIntoTrack(_dragItems, index);
+        e.Handled = true;
+    }
+
+    private void HideDropIndicator() => TrackDropIndicator.Visibility = Visibility.Collapsed;
+
+    /// <summary>Position d'insertion (index dans la piste + abscisse du repère) d'après la position du pointeur.</summary>
+    private (int Index, double X) GetInsertPoint(Point pointer)
+    {
+        int lastRealized = -1;
+        double lastRight = 0;
+        for (int i = 0; i < _track.Count; i++)
+        {
+            if (TrackList.ContainerFromIndex(i) is not FrameworkElement container) continue;
+            double left = container.TransformToVisual(TrackList).TransformPoint(new Point(0, 0)).X;
+            double right = left + container.ActualWidth;
+            if (pointer.X < (left + right) / 2) return (i, left);
+            lastRealized = i;
+            lastRight = right;
+        }
+        return (lastRealized >= 0 ? lastRealized + 1 : 0, lastRight);
+    }
+
+    // Défilement automatique de la piste quand on approche des bords pendant un glisser
+    private void AutoScrollTrack(Point pointer)
+    {
+        _trackScroll ??= FindDescendant<ScrollViewer>(TrackList);
+        if (_trackScroll == null) return;
+
+        const double edge = 56;
+        if (pointer.X < edge)
+            _trackScroll.ChangeView(Math.Max(0, _trackScroll.HorizontalOffset - 40), null, null, true);
+        else if (pointer.X > TrackList.ActualWidth - edge)
+            _trackScroll.ChangeView(_trackScroll.HorizontalOffset + 40, null, null, true);
+    }
+
+    private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            var found = FindDescendant<T>(child);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    // ── Enregistrer sous ──
+
+    private async void SaveAs_Click(object sender, RoutedEventArgs e)
+    {
+        if (_track.Count == 0)
+        {
+            await ShowDialogAsync("Enregistrer sous", "La piste est vide : ajoutez des pages avant d'enregistrer.");
+            return;
+        }
+
+        var picker = new FileSavePicker();
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        picker.FileTypeChoices.Add("PDF", new List<string> { ".pdf" });
+        picker.SuggestedFileName = _sources.Count > 0
+            ? System.IO.Path.GetFileNameWithoutExtension(_sources[0].Path) + "_modifié"
+            : "document";
+        var file = await picker.PickSaveFileAsync();
+        if (file == null) return;
+
+        // On ne réécrit jamais un PDF source (il est encore ouvert et sert à construire le résultat)
+        if (_sources.Any(s => string.Equals(s.Path, file.Path, StringComparison.OrdinalIgnoreCase)))
+        {
+            await ShowDialogAsync("Enregistrer sous",
+                "Ce fichier est l'une des sources du montage : choisissez un autre nom ou un autre dossier.");
+            return;
+        }
+
+        var pages = _track.Select(t => (t.Source.Path, t.PageIndex)).ToList();
+        string target = file.Path;
+
+        BusyOverlay.Visibility = Visibility.Visible;
+        try
+        {
+            await Task.Run(() => PdfMerger.Save(pages, target));
+        }
+        catch (Exception ex)
+        {
+            BusyOverlay.Visibility = Visibility.Collapsed;
+            await ShowDialogAsync("Enregistrer sous", $"L'enregistrement a échoué :\n{ex.Message}");
+            return;
+        }
+        BusyOverlay.Visibility = Visibility.Collapsed;
+
+        var answer = await ShowDialogAsync("Enregistré",
+            $"{pages.Count} page(s) enregistrée(s) dans :\n{target}\n\nOuvrir ce PDF dans la visionneuse ?",
+            primary: "Oui", close: "Non");
+        if (answer == ContentDialogResult.Primary)
+        {
+            SetEditorVisible(false);
+            AddFiles(new[] { target });
+        }
+    }
+
+    // ───────────── Impression (interface d'impression Windows, avec aperçu) ─────────────
+
+    private sealed record PrintPageData(BitmapImage Image, double Width, double Height);
+
+    private bool _printRegistered;
+    private PrintDocument? _printDoc;
+    private IPrintDocumentSource? _printSource;
+    private List<PrintPageData> _printData = new();
+    private readonly List<UIElement> _printPages = new();
+    private string _printTitle = AppTitle;
+
+    private async void Print_Click(object sender, RoutedEventArgs e) => await StartPrintAsync();
+
+    private async void PrintAccel_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        await StartPrintAsync();
+    }
+
+    private async Task StartPrintAsync()
+    {
+        if (_doc == null || _current == null) return;
+
+        try
+        {
+            if (!PrintManager.IsSupported())
+            {
+                await ShowDialogAsync("Impression", "L'impression n'est pas prise en charge sur cet appareil.");
+                return;
+            }
+
+            // 1) Pré-rendu des pages : l'interface d'impression a besoin d'images déjà chargées
+            BusyOverlay.Visibility = Visibility.Visible;
+            int count = (int)_doc.PageCount;
+            double dpi = count <= 20 ? 200 : count <= 60 ? 150 : 100;   // résolution réduite pour les gros documents
+            var data = new List<PrintPageData>(count);
+            for (uint i = 0; i < count; i++)
+            {
+                var (pw, ph) = PdfService.GetPageSize(_doc, i);
+                var image = await PdfService.RenderBitmapAsync(_doc, i, dpi / 96.0);
+                data.Add(new PrintPageData(image, pw, ph));
+            }
+            _printData = data;
+            _printTitle = _current.Name;
+            BusyOverlay.Visibility = Visibility.Collapsed;
+
+            // 2) Interface d'impression de Windows (aperçu, imprimante, plage de pages…)
+            RegisterPrinting();
+            await PrintManagerInterop.ShowPrintUIForWindowAsync(_hwnd);
+        }
+        catch (Exception ex)
+        {
+            BusyOverlay.Visibility = Visibility.Collapsed;
+            await ShowDialogAsync("Impression", $"L'impression a échoué :\n{ex.Message}");
+        }
+    }
+
+    private void RegisterPrinting()
+    {
+        if (!_printRegistered)
+        {
+            var manager = PrintManagerInterop.GetForWindow(_hwnd);
+            manager.PrintTaskRequested += PrintTask_Requested;
+            _printRegistered = true;
+        }
+
+        if (_printDoc != null)
+        {
+            _printDoc.Paginate -= PrintDocument_Paginate;
+            _printDoc.GetPreviewPage -= PrintDocument_GetPreviewPage;
+            _printDoc.AddPages -= PrintDocument_AddPages;
+        }
+
+        _printDoc = new PrintDocument();
+        _printSource = _printDoc.DocumentSource;
+        _printDoc.Paginate += PrintDocument_Paginate;
+        _printDoc.GetPreviewPage += PrintDocument_GetPreviewPage;
+        _printDoc.AddPages += PrintDocument_AddPages;
+    }
+
+    private void PrintTask_Requested(PrintManager sender, PrintTaskRequestedEventArgs args)
+    {
+        var source = _printSource;
+        var task = args.Request.CreatePrintTask(_printTitle, request => request.SetSource(source));
+
+        // Autoriser le choix d'une plage de pages dans l'interface d'impression
+        try
+        {
+            task.Options.PageRangeOptions.AllowAllPages = true;
+            task.Options.PageRangeOptions.AllowCustomSetOfPages = true;
+        }
+        catch { /* option non disponible : on imprime tout */ }
+
+        task.Completed += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            _printPages.Clear();
+            _printData = new List<PrintPageData>();
+        });
+    }
+
+    private void PrintDocument_Paginate(object sender, PaginateEventArgs e)
+    {
+        _printPages.Clear();
+        var options = (PrintTaskOptions)e.PrintTaskOptions;
+        PrintPageDescription description = options.GetPageDescription(0);
+
+        foreach (var page in _printData)
+            _printPages.Add(BuildPrintPage(description, page));
+
+        ((PrintDocument)sender).SetPreviewPageCount(_printPages.Count, PreviewPageCountType.Final);
+    }
+
+    private void PrintDocument_GetPreviewPage(object sender, GetPreviewPageEventArgs e)
+    {
+        var doc = (PrintDocument)sender;
+        if (e.PageNumber >= 1 && e.PageNumber <= _printPages.Count)
+            doc.SetPreviewPage(e.PageNumber, _printPages[e.PageNumber - 1]);
+    }
+
+    private void PrintDocument_AddPages(object sender, AddPagesEventArgs e)
+    {
+        var doc = (PrintDocument)sender;
+        var options = (PrintTaskOptions)e.PrintTaskOptions;
+        var ranges = options.CustomPageRanges;
+
+        if (ranges != null && ranges.Count > 0)
+        {
+            // L'utilisateur a choisi des pages précises
+            foreach (var range in ranges)
+                for (int n = range.FirstPageNumber; n <= range.LastPageNumber; n++)
+                    if (n >= 1 && n <= _printPages.Count)
+                        doc.AddPage(_printPages[n - 1]);
+        }
+        else
+        {
+            foreach (var page in _printPages) doc.AddPage(page);
+        }
+        doc.AddPagesComplete();
+    }
+
+    /// <summary>Page imprimée : image ajustée à la zone imprimable, centrée, pivotée si elle tient mieux ainsi.</summary>
+    private static UIElement BuildPrintPage(PrintPageDescription d, PrintPageData p)
+    {
+        Rect area = d.ImageableRect;
+
+        double fNormal = Math.Min(area.Width / p.Width, area.Height / p.Height);
+        double fRotated = Math.Min(area.Width / p.Height, area.Height / p.Width);
+        bool rotate = fRotated > fNormal * 1.01;
+        double f = rotate ? fRotated : fNormal;
+
+        var image = new Image
+        {
+            Source = p.Image,
+            Width = p.Width * f,
+            Height = p.Height * f,
+            Stretch = Stretch.Fill,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            RenderTransformOrigin = new Point(0.5, 0.5)
+        };
+        if (rotate) image.RenderTransform = new RotateTransform { Angle = 90 };
+
+        var imageable = new Grid
+        {
+            Width = area.Width,
+            Height = area.Height,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(area.X, area.Y, 0, 0)
+        };
+        imageable.Children.Add(image);
+
+        var page = new Grid { Width = d.PageSize.Width, Height = d.PageSize.Height };
+        page.Children.Add(imageable);
+        return page;
     }
 }
