@@ -25,6 +25,8 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.6.5" />
     <!-- Écriture / fusion de PDF (licence MIT) -->
     <PackageReference Include="PDFsharp" Version="6.2.4" />
+    <!-- Lecture du texte des PDF et position des mots, pour la sélection / copie (licence Apache 2.0) -->
+    <PackageReference Include="PdfPig" Version="0.1.16" />
   </ItemGroup>
 
   <ItemGroup>

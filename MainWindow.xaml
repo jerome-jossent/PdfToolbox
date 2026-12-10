@@ -49,6 +49,8 @@
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="P" Modifiers="Control" Invoked="PrintAccel_Invoked"/>
             <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OpenAccel_Invoked"/>
+            <KeyboardAccelerator Key="C" Modifiers="Control" Invoked="CopyAccel_Invoked"/>
+            <KeyboardAccelerator Key="F11" Invoked="FullScreenAccel_Invoked"/>
         </Grid.KeyboardAccelerators>
 
         <Grid.ColumnDefinitions>
@@ -172,6 +174,8 @@
             <ScrollViewer x:Name="PageScroll"
                           HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
                           HorizontalScrollMode="Auto" VerticalScrollMode="Auto" ZoomMode="Disabled"
+                          PointerPressed="PageScroll_PointerPressed" PointerMoved="PageScroll_PointerMoved"
+                          PointerReleased="PageScroll_PointerReleased" PointerCaptureLost="PageScroll_PointerCaptureLost"
                           ViewChanged="PageScroll_ViewChanged"
                           SizeChanged="PageScroll_SizeChanged">
                 <ItemsRepeater x:Name="PageRepeater" HorizontalAlignment="Center" Margin="0,8"
@@ -184,7 +188,12 @@
                         <DataTemplate x:DataType="local:PageItem">
                             <Border Background="White"
                                     Width="{x:Bind Width, Mode=OneWay}" Height="{x:Bind Height, Mode=OneWay}">
-                                <Image Source="{x:Bind Image, Mode=OneWay}" Stretch="Fill"/>
+                                <Grid>
+                                    <Image Source="{x:Bind Image, Mode=OneWay}" Stretch="Fill"/>
+                                    <!-- Surbrillance du texte sélectionné -->
+                                    <Path Data="{x:Bind SelectionGeometry, Mode=OneWay}" Fill="#663390FF"
+                                          IsHitTestVisible="False"/>
+                                </Grid>
                             </Border>
                         </DataTemplate>
                     </ItemsRepeater.ItemTemplate>
@@ -305,15 +314,9 @@
 
                         <Rectangle Width="1" Margin="6,10" Fill="#55FFFFFF"/>
 
-                        <Button Style="{StaticResource IconBtn}" Click="ZoomOut_Click" ToolTipService.ToolTip="Zoom arrière">
-                            <Image Style="{StaticResource IconImg}" Source="ms-appx:///Assets/zoom_out.png"/>
-                        </Button>
-                        <Slider x:Name="ZoomSlider" Width="150" Minimum="0.1" Maximum="6" Value="1" StepFrequency="0.01"
-                                IsThumbToolTipEnabled="False" VerticalAlignment="Center" Margin="4,0"
+                        <Slider x:Name="ZoomSlider" Width="75" Minimum="0.1" Maximum="6" Value="1" StepFrequency="0.01"
+                                IsThumbToolTipEnabled="False" VerticalAlignment="Center" Margin="6,0"
                                 ValueChanged="ZoomSlider_ValueChanged"/>
-                        <Button Style="{StaticResource IconBtn}" Click="ZoomIn_Click" ToolTipService.ToolTip="Zoom avant">
-                            <Image Style="{StaticResource IconImg}" Source="ms-appx:///Assets/zoom_in.png"/>
-                        </Button>
                         <Button Style="{StaticResource IconBtn}" Click="Zoom100_Click" ToolTipService.ToolTip="Taille réelle (100 %)">
                             <Image Style="{StaticResource IconImg}" Source="ms-appx:///Assets/zoom_100.png"/>
                         </Button>

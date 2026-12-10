@@ -13,3 +13,5 @@ Publication : clic droit sur le projet > Publier, ou
 
 Icônes PNG : dossier Assets/ (copiées à côté de l'exe).
 Impression : interface d'impression Windows (PrintManager / PrintDocument), aperçu fourni par l'application.
+
+Texte : sélection à la souris + Ctrl+C (bibliothèque PdfPig, Apache 2.0). F11 : plein écran. Clic molette maintenu : déplacer la fenêtre.

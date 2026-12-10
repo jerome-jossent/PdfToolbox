@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
@@ -47,6 +48,22 @@ public sealed partial class MainWindow : Window
     private bool _barVisible;
     private DispatcherQueueTimer? _hoverTimer;
 
+    // Texte : sélection / copie
+    private PdfTextSource? _text;
+    private bool _selecting, _selMoved;
+    private Point _pressPoint;
+    private (int Page, int Word)? _anchor, _focus;
+    private int _selMinPage = -1, _selMaxPage = -1;
+
+    // Plein écran / fenêtre agrandie => ajustement à la hauteur
+    private bool _wasBig;
+    private FitMode _fitBeforeBig = FitMode.Width;
+
+    // Déplacement de la fenêtre au clic molette
+    private bool _winDragging;
+    private POINT _winDragCursor;
+    private Windows.Graphics.PointInt32 _winDragOrigin;
+
     // Montage PDF
     private readonly ObservableCollection<SourceDoc> _sources = new();
     private readonly ObservableCollection<PagePick> _track = new();
@@ -89,8 +106,18 @@ public sealed partial class MainWindow : Window
         PageScroll.AddHandler(UIElement.PointerWheelChangedEvent,
             new PointerEventHandler(PageScroll_PointerWheel), true);
 
+        // Clic molette (maintenu) = déplacer la fenêtre, comme avec la barre de titre
+        RootGrid.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(Root_PointerPressed), true);
+        RootGrid.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(Root_PointerMoved), true);
+        RootGrid.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(Root_PointerReleased), true);
+        RootGrid.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(Root_PointerCaptureLost), true);
+
+        // Plein écran / agrandie : ajustement à la hauteur
+        AppWindow.Changed += AppWindow_Changed;
+
         Closed += (_, _) =>
         {
+            _text?.Dispose();
             _exportCts?.Cancel();
             _hoverTimer?.Stop();
         };
@@ -336,11 +363,15 @@ public sealed partial class MainWindow : Window
         try
         {
             var doc = await PdfService.OpenAsync(file.Path);
+            var text = await Task.Run(() => PdfTextSource.TryOpen(file.Path));   // texte et position des mots
+            ClearSelection();
             _current = file;
             _doc = doc;
             _pages.Clear();
+            _text?.Dispose();
+            _text = text;
             for (uint i = 0; i < doc.PageCount; i++)
-                _pages.Add(new PageItem(doc, i, _zoom));
+                _pages.Add(new PageItem(doc, i, _zoom, _text));
             SetDocTitle(file.Name);
             ApplyFit();
             UpdateVisiblePages();
@@ -355,9 +386,12 @@ public sealed partial class MainWindow : Window
 
     private void CloseViewer()
     {
+        ClearSelection();
         _current = null;
         _doc = null;
         _pages.Clear();
+        _text?.Dispose();
+        _text = null;
         SetDocTitle(null);
         PageRangeText.Text = "";
     }
@@ -411,8 +445,6 @@ public sealed partial class MainWindow : Window
         ApplyZoom(e.NewValue);
     }
 
-    private void ZoomIn_Click(object sender, RoutedEventArgs e) => ApplyZoom(_zoom * 1.2);
-    private void ZoomOut_Click(object sender, RoutedEventArgs e) => ApplyZoom(_zoom / 1.2);
     private void Zoom100_Click(object sender, RoutedEventArgs e) => ApplyZoom(1.0);
 
     private void PageScroll_PointerWheel(object sender, PointerRoutedEventArgs e)
@@ -466,6 +498,253 @@ public sealed partial class MainWindow : Window
         ApplyFit();
         UpdateVisiblePages();
     }
+
+    // ───────────── Sélection et copie du texte ─────────────
+
+    // Retourne la page sous le pointeur et la position locale (pixels d'affichage de la page).
+    // nearest = true : au-delà des pages ou entre deux pages, on prend la page la plus proche.
+    private (int Index, PageItem Item, Point Local)? HitPage(PointerRoutedEventArgs e, bool nearest)
+    {
+        var p = e.GetCurrentPoint(PageRepeater).Position;
+        int found = -1;
+        double y = 0;
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            double h = _pages[i].Height;
+            if (p.Y < y + h)
+            {
+                if (p.Y >= y || nearest) found = i;
+                break;
+            }
+            y += h + 16;                                   // espacement entre les pages
+            if (i == _pages.Count - 1 && nearest) found = i;
+        }
+        if (found < 0) return null;
+
+        if (PageRepeater.TryGetElement(found) is not FrameworkElement element) return null;
+        return (found, _pages[found], e.GetCurrentPoint(element).Position);
+    }
+
+    private static int NearestWord(IReadOnlyList<WordBox> words, double x, double y, double maxDistance)
+    {
+        int best = -1;
+        double bestDistance = double.MaxValue;
+        for (int i = 0; i < words.Count; i++)
+        {
+            var w = words[i];
+            double dx = x < w.Left ? w.Left - x : x > w.Right ? x - w.Right : 0;
+            double dy = y < w.Top ? w.Top - y : y > w.Bottom ? y - w.Bottom : 0;
+            double d = dx * dx + dy * dy;
+            if (d < bestDistance) { bestDistance = d; best = i; }
+        }
+        return bestDistance <= maxDistance * maxDistance ? best : -1;
+    }
+
+    private void PageScroll_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(PageScroll).Properties.IsLeftButtonPressed) return;
+
+        ClearSelection();
+        var hit = HitPage(e, nearest: false);
+        if (hit == null || hit.Value.Item.Words == null) return;
+
+        var (index, item, local) = hit.Value;
+        double k = 72.0 / 96.0 / item.Zoom;                // pixels d'affichage -> points
+        int word = NearestWord(item.Words, local.X * k, local.Y * k, 10);
+        if (word < 0) return;                              // clic dans le vide : rien à sélectionner
+
+        _anchor = _focus = (index, word);
+        _pressPoint = e.GetCurrentPoint(PageScroll).Position;
+        _selecting = true;
+        _selMoved = false;
+        PageScroll.CapturePointer(e.Pointer);
+    }
+
+    private void PageScroll_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_selecting) return;
+
+        var pos = e.GetCurrentPoint(PageScroll).Position;
+        if (!_selMoved)
+        {
+            if (Math.Abs(pos.X - _pressPoint.X) < 4 && Math.Abs(pos.Y - _pressPoint.Y) < 4) return;
+            _selMoved = true;                              // simple clic : pas de sélection
+        }
+
+        var hit = HitPage(e, nearest: true);
+        if (hit != null && hit.Value.Item.Words != null)
+        {
+            var (index, item, local) = hit.Value;
+            double k = 72.0 / 96.0 / item.Zoom;
+            int word = NearestWord(item.Words, local.X * k, local.Y * k, double.MaxValue);
+            if (word >= 0)
+            {
+                _focus = (index, word);
+                ApplySelection();
+            }
+        }
+
+        // Défilement automatique près des bords
+        if (pos.Y < 30)
+            PageScroll.ChangeView(null, Math.Max(0, PageScroll.VerticalOffset - 30), null, true);
+        else if (pos.Y > PageScroll.ActualHeight - 30)
+            PageScroll.ChangeView(null, PageScroll.VerticalOffset + 30, null, true);
+
+        e.Handled = true;
+    }
+
+    private void PageScroll_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_selecting) return;
+        _selecting = false;
+        PageScroll.ReleasePointerCapture(e.Pointer);
+        if (!_selMoved) ClearSelection();
+    }
+
+    private void PageScroll_PointerCaptureLost(object sender, PointerRoutedEventArgs e) => _selecting = false;
+
+    private ((int Page, int Word) Lo, (int Page, int Word) Hi)? SelectionBounds()
+    {
+        if (_anchor is not { } a || _focus is not { } f) return null;
+        bool aFirst = a.Page < f.Page || (a.Page == f.Page && a.Word <= f.Word);
+        return aFirst ? (a, f) : (f, a);
+    }
+
+    private void ApplySelection()
+    {
+        if (SelectionBounds() is not { } sel) return;
+        var (lo, hi) = sel;
+
+        int from = _selMinPage < 0 ? lo.Page : Math.Min(_selMinPage, lo.Page);
+        int to = _selMaxPage < 0 ? hi.Page : Math.Max(_selMaxPage, hi.Page);
+        for (int i = from; i <= to; i++)
+        {
+            if (i < 0 || i >= _pages.Count) continue;
+            if (i < lo.Page || i > hi.Page) _pages[i].ClearSelection();
+            else _pages[i].SetSelection(i == lo.Page ? lo.Word : 0, i == hi.Page ? hi.Word : int.MaxValue);
+        }
+        _selMinPage = lo.Page;
+        _selMaxPage = hi.Page;
+    }
+
+    private void ClearSelection()
+    {
+        if (_selMinPage >= 0)
+            for (int i = _selMinPage; i <= _selMaxPage && i < _pages.Count; i++) _pages[i].ClearSelection();
+        _selMinPage = _selMaxPage = -1;
+        _anchor = _focus = null;
+        _selecting = false;
+    }
+
+    private async void CopyAccel_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        // Dans un champ de texte (dossier de sortie…), Ctrl+C garde son rôle habituel
+        if (FocusManager.GetFocusedElement(RootGrid.XamlRoot) is TextBox) return;
+        if (SelectionBounds() == null) return;
+        args.Handled = true;
+        await CopySelectionAsync();
+    }
+
+    private async Task CopySelectionAsync()
+    {
+        if (SelectionBounds() is not { } sel) return;
+        var (lo, hi) = sel;
+
+        var sb = new StringBuilder();
+        for (int p = lo.Page; p <= hi.Page && p < _pages.Count; p++)
+        {
+            await _pages[p].EnsureWordsAsync();
+            var words = _pages[p].Words;
+            if (words == null || words.Count == 0) continue;
+
+            int from = p == lo.Page ? lo.Word : 0;
+            int to = Math.Min(p == hi.Page ? hi.Word : words.Count - 1, words.Count - 1);
+            WordBox? previous = null;
+            for (int i = from; i <= to; i++)
+            {
+                var w = words[i];
+                if (previous != null)
+                    sb.Append(Math.Abs(previous.Top - w.Top) < Math.Max(previous.Height, w.Height) * 0.6 ? ' ' : '\n');
+                sb.Append(w.Text);
+                previous = w;
+            }
+            if (p < hi.Page) sb.Append("\n\n");
+        }
+
+        if (sb.Length == 0) return;
+        var data = new DataPackage();
+        data.SetText(sb.ToString());
+        Clipboard.SetContent(data);
+    }
+
+    // ───────────── Plein écran / agrandie => ajustement à la hauteur ─────────────
+
+    private bool IsFullOrMaximized() => AppWindow.Presenter switch
+    {
+        OverlappedPresenter p => p.State == OverlappedPresenterState.Maximized,
+        FullScreenPresenter => true,
+        _ => false
+    };
+
+    private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (!args.DidPresenterChange && !args.DidSizeChange) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            bool big = IsFullOrMaximized();
+            if (big == _wasBig) return;
+            _wasBig = big;
+            if (big)
+            {
+                _fitBeforeBig = _fit;
+                SetFit(FitMode.Height);
+            }
+            else if (_fit == FitMode.Height)
+            {
+                SetFit(_fitBeforeBig);                   // retour au mode précédent en quittant le plein écran
+            }
+        });
+    }
+
+    // F11 : plein écran / fenêtre normale
+    private void FullScreenAccel_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        AppWindow.SetPresenter(AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen
+            ? AppWindowPresenterKind.Overlapped
+            : AppWindowPresenterKind.FullScreen);
+    }
+
+    // ───────────── Clic molette : déplacer la fenêtre ─────────────
+
+    private void Root_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(RootGrid).Properties.IsMiddleButtonPressed) return;
+        if (IsFullOrMaximized()) return;
+        if (!GetCursorPos(out _winDragCursor)) return;
+
+        _winDragOrigin = AppWindow.Position;
+        _winDragging = true;
+        RootGrid.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void Root_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_winDragging || !GetCursorPos(out var cursor)) return;
+        AppWindow.Move(new Windows.Graphics.PointInt32(
+            _winDragOrigin.X + cursor.X - _winDragCursor.X,
+            _winDragOrigin.Y + cursor.Y - _winDragCursor.Y));
+    }
+
+    private void Root_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_winDragging || e.GetCurrentPoint(RootGrid).Properties.IsMiddleButtonPressed) return;
+        _winDragging = false;
+        RootGrid.ReleasePointerCapture(e.Pointer);
+    }
+
+    private void Root_PointerCaptureLost(object sender, PointerRoutedEventArgs e) => _winDragging = false;
 
     // ───────────── Numéros des pages visibles (ex. 23, 22-23, 20-25) ─────────────
 

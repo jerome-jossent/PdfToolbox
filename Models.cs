@@ -23,14 +23,26 @@ public class PageItem : INotifyPropertyChanged
     private ImageSource? _image;
     private bool _requested;
     private CancellationTokenSource? _cts;
+    private readonly PdfTextSource? _text;
+    private Task? _wordsTask;
+    private int _selFrom = -1, _selTo = -1;
 
-    public PageItem(PdfDocument doc, uint index, double zoom)
+    public PageItem(PdfDocument doc, uint index, double zoom, PdfTextSource? text = null)
     {
         _doc = doc;
         _index = index;
         _zoom = zoom;
+        _text = text;
         (BaseWidth, BaseHeight) = PdfService.GetPageSize(doc, index);
     }
+
+    public double Zoom => _zoom;
+
+    /// <summary>Mots de la page (null tant qu'ils ne sont pas chargés).</summary>
+    public IReadOnlyList<WordBox>? Words { get; private set; }
+
+    /// <summary>Surbrillance de la sélection de texte (coordonnées d'affichage).</summary>
+    public Geometry? SelectionGeometry { get; private set; }
 
     public double BaseWidth { get; }
     public double BaseHeight { get; }
@@ -49,6 +61,7 @@ public class PageItem : INotifyPropertyChanged
     /// <summary>Lance le rendu si la page est (re)devenue visible.</summary>
     public void EnsureLoaded()
     {
+        _ = EnsureWordsAsync();   // le texte est préparé en arrière-plan, pour pouvoir sélectionner / copier
         if (_requested) return;
         _requested = true;
         _ = LoadAsync(0);
@@ -67,8 +80,80 @@ public class PageItem : INotifyPropertyChanged
         _zoom = zoom;
         OnChanged(nameof(Width));
         OnChanged(nameof(Height));
+        if (_selFrom >= 0) RebuildSelection();
         if (_requested) _ = LoadAsync(250); // re-rendu net après un court délai (anti-saccades)
     }
+
+    // ── Texte et sélection ──
+
+    public Task EnsureWordsAsync() => _wordsTask ??= LoadWordsAsync();
+
+    private async Task LoadWordsAsync()
+    {
+        if (_text == null) { Words = Array.Empty<WordBox>(); return; }
+        try
+        {
+            Words = await Task.Run(() => _text.GetWords((int)_index));
+        }
+        catch
+        {
+            Words = Array.Empty<WordBox>();
+        }
+        RebuildSelection();
+    }
+
+    /// <summary>Sélectionne les mots de from à to (inclus) ; to peut valoir int.MaxValue pour « jusqu'à la fin ».</summary>
+    public void SetSelection(int from, int to)
+    {
+        _selFrom = from;
+        _selTo = to;
+        RebuildSelection();
+    }
+
+    public void ClearSelection()
+    {
+        if (_selFrom < 0) return;
+        _selFrom = _selTo = -1;
+        RebuildSelection();
+    }
+
+    private void RebuildSelection()
+    {
+        Geometry? geometry = null;
+        var words = Words;
+        if (_selFrom >= 0 && words != null && words.Count > 0)
+        {
+            double k = 96.0 / 72.0 * _zoom;               // points -> pixels d'affichage
+            var group = new GeometryGroup { FillRule = FillRule.Nonzero };
+            int end = Math.Min(_selTo, words.Count - 1);
+
+            // Les mots d'une même ligne sont regroupés en un seul rectangle
+            double l = 0, t = 0, r = 0, b = 0;
+            bool open = false;
+            for (int i = Math.Max(_selFrom, 0); i <= end; i++)
+            {
+                var w = words[i];
+                if (open && Math.Abs(w.Top - t) < w.Height * 0.6 && w.Left >= l - 1)
+                {
+                    l = Math.Min(l, w.Left); t = Math.Min(t, w.Top);
+                    r = Math.Max(r, w.Right); b = Math.Max(b, w.Bottom);
+                }
+                else
+                {
+                    if (open) group.Children.Add(Box(l, t, r, b, k));
+                    l = w.Left; t = w.Top; r = w.Right; b = w.Bottom;
+                    open = true;
+                }
+            }
+            if (open) group.Children.Add(Box(l, t, r, b, k));
+            geometry = group;
+        }
+        SelectionGeometry = geometry;
+        OnChanged(nameof(SelectionGeometry));
+    }
+
+    private static RectangleGeometry Box(double l, double t, double r, double b, double k) =>
+        new() { Rect = new Windows.Foundation.Rect(l * k, t * k, (r - l) * k, (b - t) * k) };
 
     private async Task LoadAsync(int delayMs)
     {
